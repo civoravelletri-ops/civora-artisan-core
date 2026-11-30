@@ -345,11 +345,42 @@ Rispondi ESCLUSIVAMENTE con un JSON valido:
                 userPromptContent = `Genera il contenuto per "${campo}".`;
             }
         } else if (campo === "storia_azienda") {
-            userPromptContent = `Riscrivi questa filosofia aziendale per un vivaio: "${(contesto.testo || '').trim()}".`;
-        } else if (task === "estimate_shipping_attributes") {
-            systemPrompt = `Rispondi ESCLUSIVAMENTE con un JSON valido: {"weight": 3.5, "length": 25, "width": 25, "height": 60}`;
-            userPromptContent = `Estima peso e dimensioni per: "${contesto.productName || contesto.nome}".`;
-        } else {
+                    userPromptContent = `Riscrivi questa filosofia aziendale per un vivaio: "${(contesto.testo || '').trim()}".`;
+                } else if (task === "estimate_shipping_attributes") {
+                    systemPrompt = `Rispondi ESCLUSIVAMENTE con un JSON valido: {"weight": 3.5, "length": 25, "width": 25, "height": 60}`;
+                    userPromptContent = `Estima peso e dimensioni per: "${contesto.productName || contesto.nome}".`;
+                } else if (task === "guida_montaggio_ricambio" || campo === "guida_montaggio_ricambio") {
+                    systemPrompt = `Sei un capo-tecnico e riparatore professionista di grande esperienza per Civora.
+        Il tuo compito è scrivere una guida tecnica onesta, reale e dettagliata su cosa serve DAVVERO per sostituire questo specifico componente.
+        Non limitarti a consigli generici: sii estremamente preciso e specifico per questo esatto articolo (che si tratti di uno smartphone, PC, auto, moto, bici, caldaia, elettrodomestico o attrezzo).
+        
+        STRUTTURA OBBLIGATORIA DEL TESTO (usa questo formato pulito con emoji):
+        🧰 ATTREZZATURA PROFESSIONALE NECESSARIA:
+        - Elenca 3-5 attrezzi specifici indispensabili (es. cacciaviti calibrati Pentalobe/Tri-Point per non spanare viti, piastra termica a temperatura controllata per evitare di bruciare i circuiti col phon, ventosa di trazione, colla sigillante impermeabile specifica B-7000/T-8000, guanti antistatici, estrattore, chiavi dinamometriche, guarnizioni nuove).
+        
+        ⚠️ COSA RISCHI FACENDO DA SOLO (La realtà tecnica di oggi):
+        - Spiega in modo chiaro e realistico i rischi concreti di oggi (es. connettori flex sottili come un capello che si strappano aprendo la scocca, batterie incollate chimicamente che se forate o piegate possono andare in corto o sfiammare, micro-viti con lunghezze diverse che se invertite bucano la scheda madre, perdita dell'impermeabilità originale se non risigillato sotto pressa).
+        
+        Regole di scrittura:
+        - Tono professionale, autorevole, diretto e trasparente.
+        - Massimo 600-750 caratteri in totale.
+        - Rispondi DIRETTAMENTE con il testo formattato, senza introduzioni del tipo "Ecco la guida:".`;
+        
+                    const pezzo = contesto.nome || contesto.productName || "";
+                    const cat = contesto.categoria || contesto.productCategory || "";
+                    const marca = contesto.marca || contesto.brand || "";
+                    const modelli = contesto.modelli || contesto.compatibleModels || "";
+                    const oem = contesto.oem || contesto.oemPartNumber || "";
+        
+                    userPromptContent = `COMPONENTE DA SOSTITUIRE:
+        - Nome: "${pezzo}"
+        - Settore/Categoria: "${cat}"
+        ${marca ? `- Marca di riferimento: "${marca}"` : ''}
+        ${modelli ? `- Modelli compatibili: "${modelli}"` : ''}
+        ${oem ? `- Codice componente: "${oem}"` : ''}
+        
+        Scrivi la guida tecnica con attrezzi necessari e rischi reali di montaggio fai-da-te.`;
+                } else {
             // 🛍️ BOTTONI AI MAGIA SINGOLI PER I PRODOTTI DEL CENTRO COMMERCIALE
             const nome = contesto.nome || contesto.productName || "";
             const categoria = contesto.categoria || contesto.productCategory || "";
