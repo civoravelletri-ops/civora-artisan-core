@@ -65,7 +65,7 @@ async function imageToGeminiPart(urlOrBase64) {
     return null;
 }
 
-async function callGeminiVertex({ systemPrompt, messages = [], imageUrls = [], temperature = 0.4, maxTokens = 1500, expectJson = false, retryAttempt = 0 }) {
+async function callGeminiVertex({ systemPrompt, messages = [], imageUrls = [], temperature = 0.4, maxTokens = 1500, expectJson = false, useGoogleSearch = false, retryAttempt = 0 }) {
     const { token, projectId } = await getGoogleAuth();
     const location = 'us-central1';
     const modelId = 'gemini-3.5-flash-lite';
@@ -97,7 +97,7 @@ async function callGeminiVertex({ systemPrompt, messages = [], imageUrls = [], t
         temperature: temperature,
         maxOutputTokens: maxTokens
     };
-    if (expectJson) {
+    if (expectJson && !useGoogleSearch) {
         generationConfig.responseMimeType = 'application/json';
     }
 
@@ -111,6 +111,10 @@ async function callGeminiVertex({ systemPrompt, messages = [], imageUrls = [], t
             { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' }
         ]
     };
+
+    if (useGoogleSearch) {
+        payload.tools = [{ googleSearch: {} }];
+    }
 
     if (systemPrompt) {
         payload.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -128,11 +132,15 @@ async function callGeminiVertex({ systemPrompt, messages = [], imageUrls = [], t
     if (res.status === 429 && retryAttempt < 2) {
         console.warn(`[Gemini 429 Auto-Retry] Attendo 2s e riprovo (Tentativo ${retryAttempt + 1})...`);
         await new Promise(resolve => setTimeout(resolve, 2000));
-        return callGeminiVertex({ systemPrompt, messages, imageUrls, temperature, maxTokens, expectJson, retryAttempt: retryAttempt + 1 });
+        return callGeminiVertex({ systemPrompt, messages, imageUrls, temperature, maxTokens, expectJson, useGoogleSearch, retryAttempt: retryAttempt + 1 });
     }
 
     if (!res.ok) {
         const details = await res.text();
+        if (useGoogleSearch) {
+            console.warn('[Gemini Search Fallback] Google Search non supportato o fallito, riprovo senza ricerca web:', details);
+            return callGeminiVertex({ systemPrompt, messages, imageUrls, temperature, maxTokens, expectJson, useGoogleSearch: false, retryAttempt: 0 });
+        }
         throw new Error(`Gemini API Error (${res.status}): ${details}`);
     }
 
@@ -174,43 +182,120 @@ export default async function handler(req, res) {
         const action = payload.action || 'giudizio';
 
         // =====================================================================================
-        // AZIONE 1 (PRIORITÀ): IL GIUDIZIO DEL CONCIERGE (CON GEMINI 3.5 FLASH-LITE)
+        // AZIONE 1: ANALISI AI OGGETTIVA CON STELLINE (PRODOTTI, RICAMBI E SERVIZI)
         // =====================================================================================
         if (action === 'giudizio') {
-            const productData = payload;
-            const imagesToAnalyze = productData.allImages && productData.allImages.length > 0
-                ? productData.allImages.slice(0, 3)
-                : (productData.imageUrl ? [productData.imageUrl] : []);
+            const d = payload;
+            const isRicambio = Boolean(d.isRicambio || d.productType === 'ricambio' || d.itemType === 'ricambio');
+            const isService = Boolean(d.isService || d.itemType === 'service');
+            const itemKind = isService ? 'SERVIZIO' : (isRicambio ? 'RICAMBIO' : 'PRODOTTO');
 
-            const promptSystem = `Sei l'AI Core di Civora. Il tuo compito è analizzare i dati visivi e testuali per aiutare il negoziante o il cliente.
-REGOLE DI ANALISI:
-1. Se l'input contiene TRASCRIZIONI DI APPUNTI o REGOLE: Il tuo "summary" deve essere la lista pulita e ordinata di quelle regole per addestrare l'assistente Jonny.
-2. Se l'input riguarda un PRODOTTO: Comportati come un Concierge onesto, osservando le immagini (se presenti) e descrivendo il valore reale con pregi (pros) e cose da considerare (cons).
-3. Se vedi dati ARTIGIANALI: Enfatizza l'unicità e il lavoro manuale.
-4. DEVI SEMPRE RISPONDERE SOLO CON UN OGGETTO JSON VALIDO.
+            const imagesToAnalyze = Array.isArray(d.allImages) && d.allImages.length > 0
+                ? d.allImages.slice(0, 3)
+                : (d.imageUrl ? [d.imageUrl] : []);
 
-Formato JSON:
+            const formatSpecsList = (arr) => {
+                if (!Array.isArray(arr) || arr.length === 0) return '';
+                return arr
+                    .filter(s => s && s.label && s.value)
+                    .map(s => `${s.label}: ${s.value}`)
+                    .join(' | ');
+            };
+
+            const specsLine = [formatSpecsList(d.cardSpecs), formatSpecsList(d.advancedSpecs)].filter(Boolean).join(' | ');
+            const compatModels = Array.isArray(d.compatibleModels)
+                ? d.compatibleModels.join(', ')
+                : (d.compatibleModels || '');
+
+            const promptSystem = `Sei un analista tecnico neutro e indipendente per Civora.
+Non sei un venditore e non ti interessa spingere il cliente a comprare o scoraggiarlo: il tuo unico compito è dire la VERITÀ oggettiva su ciò che il negoziante sta pubblicando (${itemKind}), in italiano chiaro, semplice e naturale.
+
+REGOLE FONDAMENTALI:
+1. VOTO A STELLINE ("rating" da 1.0 a 5.0, es. 4.3):
+   - Valuta in modo reale ed equilibrato la qualità tecnica, i materiali, la chiarezza delle informazioni e il rapporto qualità/prezzo nella sua fascia e condizione.
+   - NON dare 5.0 a tutto. Esempi orientativi: 4.5-4.9 per top di gamma/originali nuovi ben descritti, 3.8-4.4 per prodotti/ricambi buoni e onesti nella fascia media o compatibili di qualità, 3.0-3.7 per articoli molto basici/economici o con limiti evidenti.
+   - NON penalizzare un prodotto economico o artigianale solo perché costa poco: valuta ciò che offre rispetto a quello che è.
+2. COMMENTO BREVE SEMPRE VISIBILE ("summary", MASSIMO 240 caratteri, max 3 righe):
+   - Vai subito al sodo: cos'è davvero, a cosa serve nella pratica e qual è il suo limite principale.
+   - Tono da giudice neutro e diretto, zero frasi pubblicitarie ("imperdibile", "fantastico", "approfitta").
+3. APPROFONDIMENTO ESPANDIBILE ("pros" e "cons"):
+   - "pros": 2 o 3 punti secchi su ciò che fa bene o sulle caratteristiche tecniche reali utili.
+   - "cons": 1 o 3 punti secchi sui limiti reali, su ciò che NON fa, o su ciò a cui fare attenzione.
+4. REGOLA D'ORO SULLE VARIANTI E TAGLIE:
+   - NON dire MAI che una taglia, un colore o una capacità è "meglio" di un'altra (es. MAI dire "meglio 1TB di 128GB", "meglio taglia L", "meglio Rosso di Beige"): sono scelte personali del cliente!
+   - Spiega invece solo le differenze tecniche reali che un cliente normale potrebbe non sapere (es. RAM DDR4 vs DDR5, schermo OLED vs LCD Incell, tessuto leggero estivo vs invernale, ricambio Originale vs Compatibile).
+   - Se nell'elenco sono presenti più colori o varianti, NON descrivere il prodotto come se esistesse solo il colore visto in una foto! Parla del modello in generale e cita eventualmente che è disponibile in più varianti.
+5. REGOLE SPECIFICHE PER I RICAMBI (se è un RICAMBIO):
+   - Specifica chiaramente la qualità reale (Originale vs Compatibile/Aftermarket), i modelli compatibili e se il montaggio fai-da-te presenta rischi o richiede attrezzatura tecnica (e cita se il negozio offre il montaggio).
+6. REGOLE SPECIFICHE PER I SERVIZI (se è un SERVIZIO):
+   - Spiega con chiarezza cosa include l'intervento, i tempi stimati, come si svolge (in negozio o con ritiro a casa TRIS) e cosa NON è incluso o va verificato prima.
+7. NON inventare mai dati tecnici o accessori non presenti nella scheda o nelle foto.
+8. RISPONDI ESCLUSIVAMENTE CON UN OGGETTO JSON VALIDO, senza testo fuori dal JSON.
+
+Formato JSON obbligatorio:
 {
-    "summary": "Contenuto principale (regole estratte o giudizio breve sul prodotto)...",
-    "pros": ["Punto di forza 1", "Punto di forza 2"],
-    "cons": ["Eventuale limite o cosa da considerare"]
+    "rating": 4.2,
+    "summary": "Giudizio breve max 240 caratteri: cos'è, a cosa serve e limite principale.",
+    "pros": ["Punto tecnico concreto 1", "Punto tecnico concreto 2"],
+    "cons": ["Limite reale o cosa non fa 1", "Cosa verificare 2"]
 }`;
 
-            const promptUser = `Dati del prodotto:
-- Nome: ${productData.productName}
-- Categoria: ${productData.productCategory}
-- Marca: ${productData.brand || 'Artigianale/Non specificata'}
-- Prezzo: €${productData.price}
-- Condizione: ${productData.condition || 'new'}
-- Descrizione Negoziante: ${productData.shortDescription || productData.productDescription || 'Nessuna'}`;
+            let promptUser = '';
+            if (isService) {
+                promptUser = `TIPO: SERVIZIO PROFESSIONALE
+- Nome Servizio: ${d.productName || d.serviceName || ''}
+- Categoria: ${d.productCategory || d.serviceCategory || ''}
+- Prezzo / Tariffa: ${d.priceSummary || (d.price > 0 ? `€${d.price}` : 'Su preventivo')}
+- Durata stimata: ${d.durationLabel || 'Non specificata'}
+- Modalità di svolgimento: ${d.logisticsSummary || 'In negozio'}
+- Opzioni a listino: ${d.variantsSummary || 'Nessuna variante multipla'}
+- Richiede foto/file o note dal cliente: ${d.customerRequirements || 'No'}
+- Descrizione breve: ${d.shortDescription || 'Nessuna'}
+- Descrizione completa: ${d.productDescription || d.fullDescription || 'Nessuna'}`;
+            } else if (isRicambio) {
+                promptUser = `TIPO: RICAMBIO TECNICO
+- Nome Ricambio: ${d.productName || ''}
+- Settore / Categoria: ${d.productCategory || ''}${d.subCategory ? ` > ${d.subCategory}` : ''}
+- Marca / Casa Madre: ${d.brand || 'Non specificata'}
+- Qualità Ricambio: ${d.sparePartQuality || 'Non specificata'}
+- Codice OEM / Part Number: ${d.oemPartNumber || 'Non indicato'}
+- Modelli Compatibili: ${compatModels || 'Non specificati'}
+- Condizione: ${d.condition || 'new'}
+- Prezzo: €${d.price}
+- Montaggio offerto dal negozio: ${d.offersInstallationService ? `Sì, montaggio fisso a €${d.installationPrice ?? 0}` : (d.requiresInstallation ? 'Consigliato montaggio tecnico (non incluso)' : 'No / fai-da-te')}
+- Varianti disponibili: ${d.variantsSummary || 'Singola variante'}
+- Specifiche Tecniche: ${specsLine || 'Non specificate'}
+- Materiale / Dimensioni: ${[d.material, d.dimensions].filter(Boolean).join(' | ') || 'Non specificati'}
+- Descrizione breve: ${d.shortDescription || 'Nessuna'}
+- Descrizione completa: ${d.productDescription || 'Nessuna'}`;
+            } else {
+                promptUser = `TIPO: PRODOTTO COMMERCIALE
+- Nome Prodotto: ${d.productName || ''}
+- Categoria: ${d.productCategory || ''}${d.subCategory ? ` > ${d.subCategory}` : ''}
+- Marca / Produttore: ${d.brand || 'Artigianale / Non specificata'}
+- Prezzo: €${d.price}
+- Condizione: ${d.condition || 'new'}
+- Per chi è: ${d.targetAudience || 'Non specificato'}
+- Varianti disponibili: ${d.variantsSummary || 'Singolo articolo senza varianti'}
+- Specifiche Tecniche: ${specsLine || 'Non specificate'}
+- Materiale / Composizione / Dimensioni: ${[d.material, d.composition, d.dimensions].filter(Boolean).join(' | ') || 'Non specificati'}
+- Descrizione breve: ${d.shortDescription || 'Nessuna'}
+- Descrizione completa: ${d.productDescription || 'Nessuna'}`;
+            }
+
+            const hasSearchableIdentity = !isService && Boolean(
+                (d.brand && String(d.brand).trim().length > 1 && !String(d.brand).toLowerCase().includes('artigian') && !String(d.brand).toLowerCase().includes('locale')) ||
+                (d.oemPartNumber && String(d.oemPartNumber).trim().length > 1)
+            );
 
             let rawJsonText = await callGeminiVertex({
                 systemPrompt: promptSystem,
                 messages: [{ role: 'user', content: promptUser }],
                 imageUrls: imagesToAnalyze,
-                temperature: 0.5,
+                temperature: 0.35,
                 maxTokens: 1200,
-                expectJson: true
+                expectJson: true,
+                useGoogleSearch: hasSearchableIdentity
             });
 
             rawJsonText = rawJsonText.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
@@ -218,7 +303,18 @@ Formato JSON:
             const end = rawJsonText.lastIndexOf('}');
             if (start !== -1 && end !== -1) rawJsonText = rawJsonText.substring(start, end + 1);
 
-            const aiJudgmentJSON = JSON.parse(rawJsonText);
+            const parsed = JSON.parse(rawJsonText);
+            let numRating = parseFloat(parsed.rating);
+            if (isNaN(numRating)) numRating = 4.0;
+            numRating = Math.round(Math.min(5.0, Math.max(1.0, numRating)) * 10) / 10;
+
+            const aiJudgmentJSON = {
+                rating: numRating,
+                summary: String(parsed.summary || '').trim(),
+                pros: Array.isArray(parsed.pros) ? parsed.pros.map(x => String(x || '').trim()).filter(Boolean) : [],
+                cons: Array.isArray(parsed.cons) ? parsed.cons.map(x => String(x || '').trim()).filter(Boolean) : []
+            };
+
             return res.status(200).json(aiJudgmentJSON);
         }
 
