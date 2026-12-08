@@ -537,8 +537,9 @@ async function handlePersonalShopperCarrelli(req, res) {
        - Usa ESATTAMENTE gli "id" e i "variantId" (se il prodotto ha "formati") presenti nella lista "Prodotti Negozio". Non inventare ID o prezzi.
 
     ANALIZZA LA RICHIESTA DELL'UTENTE:
-    - Se l'utente scrive solo un saluto generico (es. "ciao", "salve", "buongiorno") lascia l'array "carrelli" completamente VUOTO [].
-    - Altrimenti, crea esattamente 3 diverse proposte di carrelli (1. Classico/Equilibrato, 2. Selezione Gourmet/Pregiata, 3. Pratico/Leggero o Conveniente).
+        - Se è presente una CRONOLOGIA CONVERSAZIONE PRECEDENTE, tienine conto per modifiche o aggiunte (es. "togli il maiale", "fai per 6 persone", "cambia budget") e aggiorna i 3 carrelli di conseguenza.
+        - Se l'utente scrive solo un saluto generico (es. "ciao", "salve", "buongiorno") lascia l'array "carrelli" completamente VUOTO [].
+        - Altrimenti, crea esattamente 3 diverse proposte di carrelli (1. Classico/Equilibrato, 2. Selezione Gourmet/Pregiata, 3. Pratico/Leggero o Conveniente).
 
     REQUISITI DI RISPOSTA:
     Rispondi SOLO ed ESCLUSIVAMENTE con un JSON valido seguendo ESATTAMENTE questo ordine di campi (prima compili i carrelli con i prodotti e poi calcoli le descrizioni e il messaggio finale coerenti con il peso reale):
@@ -561,8 +562,11 @@ async function handlePersonalShopperCarrelli(req, res) {
       "messaggioConversazione": "Testo caloroso e amichevole dove riassumi le 3 proposte citando ESATTAMENTE i tagli inseriti nei carrelli e i pesi reali sommati."
     }`;
 
-    const promptUtente = `Richiesta Utente: "${contesto.richiestaUtente}". Prodotti Negozio: ${JSON.stringify(prodottiLeggeri)}`;
-    const aiResponse = await callGeminiAPI(systemPrompt, promptUtente, 0.2, true);
+    const historyLines = Array.isArray(contesto.cronologia) && contesto.cronologia.length > 0
+            ? `\nCRONOLOGIA CONVERSAZIONE PRECEDENTE:\n${contesto.cronologia.slice(-8).map(m => `${m.role === 'user' ? 'Cliente' : 'Assistente'}: ${String(m.content || '').slice(0, 350)}`).join('\n')}\n`
+            : '';
+        const promptUtente = `${historyLines}Richiesta Attuale Utente: "${contesto.richiestaUtente}". Prodotti Negozio: ${JSON.stringify(prodottiLeggeri)}`;
+        const aiResponse = await callGeminiAPI(systemPrompt, promptUtente, 0.2, true);
 
     try {
         return res.status(200).json(parseJsonSafe(aiResponse));
@@ -570,6 +574,58 @@ async function handlePersonalShopperCarrelli(req, res) {
         console.error("Errore parsing JSON in personal shopper:", e, "Risposta grezza:", aiResponse);
         return res.status(500).json({ error: "Errore generazione carrelli" });
     }
+}
+
+async function handleTranscribeVoice(req, res) {
+    const { audioBase64, mimeType } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+        return res.status(400).json({ error: 'Audio mancante' });
+    }
+    const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '').trim();
+    if (!cleanBase64 || cleanBase64.length > 8 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Audio non valido o troppo lungo' });
+    }
+
+    const safeMime = (typeof mimeType === 'string' && /^audio\/[a-z0-9.+-]+$/i.test(mimeType.split(';')[0].trim()))
+        ? mimeType.split(';')[0].trim()
+        : 'audio/webm';
+
+    const { token, projectId } = await getGoogleAccessToken();
+    const location = 'us-central1';
+    const modelId = 'gemini-3.5-flash-lite';
+    const url = `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/${location}/publishers/google/models/${modelId}:generateContent`;
+
+    const payload = {
+        contents: [{
+            role: 'user',
+            parts: [
+                { text: 'Trascrivi esattamente ciò che viene detto in questo messaggio vocale. Rispondi SOLO con il testo trascritto nella lingua parlata, senza virgolette, senza spiegazioni e senza prefissi. Se non si capisce nulla o è solo silenzio, rispondi con stringa vuota.' },
+                { inlineData: { mimeType: safeMime, data: cleanBase64 } }
+            ]
+        }],
+        generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 512
+        }
+    };
+
+    const gRes = await fetch(url, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    if (!gRes.ok) {
+        const errTxt = await gRes.text();
+        throw new Error(`Errore trascrizione Gemini (${gRes.status}): ${errTxt}`);
+    }
+
+    const gData = await gRes.json();
+    const text = (gData.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    return res.status(200).json({ text });
 }
 
 // ==================================================================
@@ -704,8 +760,9 @@ export default async function handler(req, res) {
             case 'propose_discount_offer': return await handleProposeDiscountOffer(req, res);
             case 'escalate_to_owner': return await handleEscalateToOwner(req, res);
             case 'personal_shopper_carrelli': return await handlePersonalShopperCarrelli(req, res);
-            case 'cura_persona_consultant': return await handleCuraPersonaConsultant(req, res);
-            default: return res.status(400).json({ error: 'Azione sconosciuta: ' + action });
+                        case 'cura_persona_consultant': return await handleCuraPersonaConsultant(req, res);
+                        case 'transcribe_voice': return await handleTranscribeVoice(req, res);
+                        default: return res.status(400).json({ error: 'Azione sconosciuta: ' + action });
         }
     } catch (error) {
         console.error("Errore generale nell'handler:", error);
